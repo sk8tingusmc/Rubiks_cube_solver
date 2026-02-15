@@ -1,0 +1,26 @@
+name: rubix_solver
+description: "Rubik's Cube Solver - Solve your cube step by step"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  provider: ^6.1.1
+  shared_preferences: ^2.2.2
+  vector_math: ^2.1.4
+  image_picker: ^1.1.2        # Camera photo capture
+  image: ^4.3.0               # Image processing (RGB/HSV)
+  cuber: ^0.4.0               # Kociemba two-phase Rubik's cube solver
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

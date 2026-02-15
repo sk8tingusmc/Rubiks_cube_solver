@@ -1,0 +1,1419 @@
+================================================================================
+RUBIK'S CUBE SOLVER - COORDINATE SYSTEM / FACELET CONVERSION BUG
+================================================================================
+
+PROBLEM SUMMARY:
+----------------
+This Flutter app lets users input a Rubik's cube state and solves it using the
+"cuber" package (Kociemba two-phase algorithm).
+
+THE BUG:
+- When user generates a SCRAMBLE (applies random moves to solved cube), solving works
+- When user MANUALLY ENTERS stickers, the solver returns null (no solution found)
+- The centers are correct (U,R,F,D,L,B) but the solver still fails
+
+WHAT WE'VE TRIED:
+1. Only mirroring Back face columns (col -> 2-col): Manual entry fails
+2. Mirroring Back face 180 degrees (both row AND col): Scrambles fail
+3. The coordinate systems are inconsistent between:
+   - How the app stores/displays faces (front-view perspective)
+   - How moves are applied (kociemba_solver.dart _getAdjacentEdges)
+   - How facelet string is generated for cuber package (cuber_solver.dart)
+
+KEY QUESTION:
+How should each face be transformed when converting from our internal storage
+to Kociemba facelet format? The Back face definitely needs some transformation,
+but the current attempts break either scrambles or manual entry.
+
+STORAGE FORMAT:
+- CubeModel stores faces in order: U, D, F, B, L, R (FacePosition enum order)
+- Each face is stored as 3x3 grid, row 0-2, col 0-2
+- Faces are stored as viewed from OUTSIDE the cube looking AT that face
+- So Back face is stored as if you walked behind the cube and looked at it
+
+KOCIEMBA FACELET FORMAT:
+- 54 character string in order: U(9) R(9) F(9) D(9) L(9) B(9)
+- Each face read left-to-right, top-to-bottom
+- Each character is the face letter (U/R/F/D/L/B) that sticker belongs to in solved state
+
+THE CONFLICT:
+- applyMove() in kociemba_solver.dart uses _getAdjacentEdges() which has specific
+  coordinate mappings for how faces connect
+- These mappings work correctly for scrambles (applying moves to solved cube)
+- But when we convert to facelet string, the Back face (and possibly others)
+  need transformation to match what Kociemba expects
+- The transformation that fixes manual entry breaks scrambles, and vice versa
+
+================================================================================
+FILE: lib/core/constants/cube_colors.dart
+================================================================================
+
+import 'package:flutter/material.dart';
+import '../../app/theme/app_theme.dart';
+
+/// Standard Rubik's cube colors
+enum CubeColor {
+  white,
+  yellow,
+  green,
+  blue,
+  red,
+  orange,
+}
+
+extension CubeColorExtension on CubeColor {
+  /// Get the display color for this cube color
+  Color get color {
+    switch (this) {
+      case CubeColor.white:
+        return AppTheme.cubeWhite;
+      case CubeColor.yellow:
+        return AppTheme.cubeYellow;
+      case CubeColor.green:
+        return AppTheme.cubeGreen;
+      case CubeColor.blue:
+        return AppTheme.cubeBlue;
+      case CubeColor.red:
+        return AppTheme.cubeRed;
+      case CubeColor.orange:
+        return AppTheme.cubeOrange;
+    }
+  }
+
+  /// Get the single character notation for this color
+  String get notation {
+    switch (this) {
+      case CubeColor.white:
+        return 'W';
+      case CubeColor.yellow:
+        return 'Y';
+      case CubeColor.green:
+        return 'G';
+      case CubeColor.blue:
+        return 'B';
+      case CubeColor.red:
+        return 'R';
+      case CubeColor.orange:
+        return 'O';
+    }
+  }
+
+  /// Get the display name
+  String get displayName {
+    switch (this) {
+      case CubeColor.white:
+        return 'White';
+      case CubeColor.yellow:
+        return 'Yellow';
+      case CubeColor.green:
+        return 'Green';
+      case CubeColor.blue:
+        return 'Blue';
+      case CubeColor.red:
+        return 'Red';
+      case CubeColor.orange:
+        return 'Orange';
+    }
+  }
+
+  /// Parse from notation character
+  static CubeColor fromNotation(String char) {
+    switch (char.toUpperCase()) {
+      case 'W':
+        return CubeColor.white;
+      case 'Y':
+        return CubeColor.yellow;
+      case 'G':
+        return CubeColor.green;
+      case 'B':
+        return CubeColor.blue;
+      case 'R':
+        return CubeColor.red;
+      case 'O':
+        return CubeColor.orange;
+      default:
+        throw ArgumentError('Unknown color notation: $char');
+    }
+  }
+}
+
+/// Face positions on a Rubik's cube
+enum FacePosition {
+  up,    // U - White (top)
+  down,  // D - Yellow (bottom)
+  front, // F - Green
+  back,  // B - Blue
+  left,  // L - Orange
+  right, // R - Red
+}
+
+extension FacePositionExtension on FacePosition {
+  /// Standard notation character
+  String get notation {
+    switch (this) {
+      case FacePosition.up:
+        return 'U';
+      case FacePosition.down:
+        return 'D';
+      case FacePosition.front:
+        return 'F';
+      case FacePosition.back:
+        return 'B';
+      case FacePosition.left:
+        return 'L';
+      case FacePosition.right:
+        return 'R';
+    }
+  }
+
+  /// Display name
+  String get displayName {
+    switch (this) {
+      case FacePosition.up:
+        return 'Top';
+      case FacePosition.down:
+        return 'Bottom';
+      case FacePosition.front:
+        return 'Front';
+      case FacePosition.back:
+        return 'Back';
+      case FacePosition.left:
+        return 'Left';
+      case FacePosition.right:
+        return 'Right';
+    }
+  }
+
+  /// Standard solved center color for this face
+  CubeColor get solvedCenterColor {
+    switch (this) {
+      case FacePosition.up:
+        return CubeColor.white;
+      case FacePosition.down:
+        return CubeColor.yellow;
+      case FacePosition.front:
+        return CubeColor.green;
+      case FacePosition.back:
+        return CubeColor.blue;
+      case FacePosition.left:
+        return CubeColor.orange;
+      case FacePosition.right:
+        return CubeColor.red;
+    }
+  }
+
+  /// Opposite face
+  FacePosition get opposite {
+    switch (this) {
+      case FacePosition.up:
+        return FacePosition.down;
+      case FacePosition.down:
+        return FacePosition.up;
+      case FacePosition.front:
+        return FacePosition.back;
+      case FacePosition.back:
+        return FacePosition.front;
+      case FacePosition.left:
+        return FacePosition.right;
+      case FacePosition.right:
+        return FacePosition.left;
+    }
+  }
+
+  /// Parse from notation character
+  static FacePosition fromNotation(String char) {
+    switch (char.toUpperCase()) {
+      case 'U':
+        return FacePosition.up;
+      case 'D':
+        return FacePosition.down;
+      case 'F':
+        return FacePosition.front;
+      case 'B':
+        return FacePosition.back;
+      case 'L':
+        return FacePosition.left;
+      case 'R':
+        return FacePosition.right;
+      default:
+        throw ArgumentError('Unknown face notation: $char');
+    }
+  }
+}
+
+================================================================================
+FILE: lib/domain/models/move.dart
+================================================================================
+
+import '../../core/constants/cube_colors.dart';
+
+/// Direction of a cube move
+enum MoveDirection {
+  clockwise,        // 90 degrees clockwise (no suffix)
+  counterClockwise, // 90 degrees counter-clockwise (')
+  double,           // 180 degrees (2)
+}
+
+/// Represents a single move on a Rubik's cube
+class Move {
+  /// Which face to rotate
+  final FacePosition face;
+
+  /// Direction of rotation
+  final MoveDirection direction;
+
+  const Move(this.face, this.direction);
+
+  /// Parse from standard notation (e.g., "R", "R'", "R2", "U", "U'", "U2")
+  factory Move.fromNotation(String notation) {
+    if (notation.isEmpty) {
+      throw ArgumentError('Empty move notation');
+    }
+
+    final faceChar = notation[0].toUpperCase();
+    final face = FacePositionExtension.fromNotation(faceChar);
+
+    MoveDirection direction;
+    if (notation.length == 1) {
+      direction = MoveDirection.clockwise;
+    } else if (notation.endsWith("'") || notation.endsWith("'")) {
+      direction = MoveDirection.counterClockwise;
+    } else if (notation.endsWith('2')) {
+      direction = MoveDirection.double;
+    } else {
+      throw ArgumentError('Unknown move notation: $notation');
+    }
+
+    return Move(face, direction);
+  }
+
+  /// Standard notation string
+  String get notation {
+    final suffix = switch (direction) {
+      MoveDirection.clockwise => '',
+      MoveDirection.counterClockwise => "'",
+      MoveDirection.double => '2',
+    };
+    return '${face.notation}$suffix';
+  }
+
+  /// Human-readable description
+  String get description {
+    final directionText = switch (direction) {
+      MoveDirection.clockwise => 'clockwise',
+      MoveDirection.counterClockwise => 'counter-clockwise',
+      MoveDirection.double => '180 degrees',
+    };
+    return 'Rotate ${face.displayName} face $directionText';
+  }
+
+  /// Short description for UI
+  String get shortDescription {
+    final directionText = switch (direction) {
+      MoveDirection.clockwise => 'CW',
+      MoveDirection.counterClockwise => 'CCW',
+      MoveDirection.double => '180',
+    };
+    return '${face.displayName} $directionText';
+  }
+
+  /// Get the inverse move
+  Move get inverse {
+    final newDirection = switch (direction) {
+      MoveDirection.clockwise => MoveDirection.counterClockwise,
+      MoveDirection.counterClockwise => MoveDirection.clockwise,
+      MoveDirection.double => MoveDirection.double,
+    };
+    return Move(face, newDirection);
+  }
+
+  /// Alias for inverse - used for animation reversal
+  Move get reversed => inverse;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is Move && face == other.face && direction == other.direction;
+  }
+
+  @override
+  int get hashCode => Object.hash(face, direction);
+
+  @override
+  String toString() => 'Move($notation)';
+}
+
+/// Parse a sequence of moves from notation string
+/// e.g., "R U R' U'" or "R U R' U' R' F R2 U' R' U' R U R' F'"
+List<Move> parseMoveSequence(String notation) {
+  final moves = <Move>[];
+  final parts = notation.trim().split(RegExp(r'\s+'));
+
+  for (final part in parts) {
+    if (part.isEmpty) continue;
+    moves.add(Move.fromNotation(part));
+  }
+
+  return moves;
+}
+
+/// Convert a list of moves to notation string
+String movesToNotation(List<Move> moves) {
+  return moves.map((m) => m.notation).join(' ');
+}
+
+================================================================================
+FILE: lib/domain/models/cube_model.dart
+================================================================================
+
+import 'dart:typed_data';
+import '../../core/constants/cube_colors.dart';
+
+/// Represents a Rubik's cube state
+/// Uses efficient Uint8List storage (each byte = one sticker color index)
+class CubeModel {
+  /// Cube size (3 for 3x3)
+  final int size;
+
+  /// Flattened state: 6 * size * size stickers
+  /// Order: U, D, F, B, L, R
+  /// Each face reads left-to-right, top-to-bottom
+  final Uint8List _state;
+
+  CubeModel._internal(this.size, this._state);
+
+  /// Create a blank cube with centers pre-set to correct colors
+  /// Centers are locked and cannot be changed by the user
+  factory CubeModel.blank(int size) {
+    final state = Uint8List(6 * size * size);
+    // Default to white (index 0) for all stickers
+
+    // Pre-set center stickers to correct colors (for 3x3)
+    if (size == 3) {
+      final center = size ~/ 2; // = 1 for 3x3
+      final faceSize = size * size; // = 9 for 3x3
+
+      for (int face = 0; face < 6; face++) {
+        final position = FacePosition.values[face];
+        final centerColor = position.solvedCenterColor;
+        final centerIndex = face * faceSize + center * size + center;
+        state[centerIndex] = centerColor.index;
+      }
+    }
+
+    return CubeModel._internal(size, state);
+  }
+
+  /// Create a solved cube with standard colors
+  factory CubeModel.solved(int size) {
+    final state = Uint8List(6 * size * size);
+    final faceSize = size * size;
+
+    for (int face = 0; face < 6; face++) {
+      final position = FacePosition.values[face];
+      final colorIndex = position.solvedCenterColor.index;
+      for (int i = 0; i < faceSize; i++) {
+        state[face * faceSize + i] = colorIndex;
+      }
+    }
+
+    return CubeModel._internal(size, state);
+  }
+
+  /// Create a copy of this cube
+  CubeModel copy() {
+    return CubeModel._internal(size, Uint8List.fromList(_state));
+  }
+
+  /// Get stickers per face
+  int get stickersPerFace => size * size;
+
+  /// Total stickers
+  int get totalStickers => 6 * stickersPerFace;
+
+  /// Get color at position
+  CubeColor getColor(FacePosition face, int row, int col) {
+    final index = _getIndex(face, row, col);
+    return CubeColor.values[_state[index]];
+  }
+
+  /// Set color at position
+  void setColor(FacePosition face, int row, int col, CubeColor color) {
+    final index = _getIndex(face, row, col);
+    _state[index] = color.index;
+  }
+
+  /// Get entire face as 2D list
+  List<List<CubeColor>> getFace(FacePosition face) {
+    final result = <List<CubeColor>>[];
+    for (int row = 0; row < size; row++) {
+      final rowColors = <CubeColor>[];
+      for (int col = 0; col < size; col++) {
+        rowColors.add(getColor(face, row, col));
+      }
+      result.add(rowColors);
+    }
+    return result;
+  }
+
+  /// Set entire face from 2D list
+  void setFace(FacePosition face, List<List<CubeColor>> colors) {
+    for (int row = 0; row < size; row++) {
+      for (int col = 0; col < size; col++) {
+        setColor(face, row, col, colors[row][col]);
+      }
+    }
+  }
+
+  /// Get center color of a face (for validation)
+  CubeColor getCenterColor(FacePosition face) {
+    final center = size ~/ 2;
+    return getColor(face, center, center);
+  }
+
+  /// Check if position is the center sticker (which is locked)
+  bool isCenterPosition(int row, int col) {
+    final center = size ~/ 2;
+    return row == center && col == center;
+  }
+
+  /// Check if all stickers have been assigned (no blanks)
+  bool get isComplete {
+    // For our app, we consider it complete if user has assigned colors
+    // In blank state, everything is white which is valid
+    return true;
+  }
+
+  /// Count stickers of each color
+  Map<CubeColor, int> get colorCounts {
+    final counts = <CubeColor, int>{};
+    for (final color in CubeColor.values) {
+      counts[color] = 0;
+    }
+    for (int i = 0; i < _state.length; i++) {
+      final color = CubeColor.values[_state[i]];
+      counts[color] = counts[color]! + 1;
+    }
+    return counts;
+  }
+
+  /// Check if cube has valid color counts (9 of each color for 3x3)
+  bool get hasValidColorCounts {
+    final counts = colorCounts;
+    final expectedCount = stickersPerFace;
+    return counts.values.every((count) => count == expectedCount);
+  }
+
+  /// Convert to Kociemba-style notation string
+  /// Order: URFDLB (Up, Right, Front, Down, Left, Back)
+  String toKociembaString() {
+    final buffer = StringBuffer();
+
+    // Kociemba order: U, R, F, D, L, B
+    final kociembaOrder = [
+      FacePosition.up,
+      FacePosition.right,
+      FacePosition.front,
+      FacePosition.down,
+      FacePosition.left,
+      FacePosition.back,
+    ];
+
+    for (final face in kociembaOrder) {
+      for (int row = 0; row < size; row++) {
+        for (int col = 0; col < size; col++) {
+          final color = getColor(face, row, col);
+          // Map color to face character based on center
+          buffer.write(_colorToFaceChar(color));
+        }
+      }
+    }
+
+    return buffer.toString();
+  }
+
+  String _colorToFaceChar(CubeColor color) {
+    // Map color to the face that has that color in solved state
+    switch (color) {
+      case CubeColor.white:
+        return 'U';
+      case CubeColor.yellow:
+        return 'D';
+      case CubeColor.green:
+        return 'F';
+      case CubeColor.blue:
+        return 'B';
+      case CubeColor.orange:
+        return 'L';
+      case CubeColor.red:
+        return 'R';
+    }
+  }
+
+  /// Check if cube is in solved state
+  bool get isSolved {
+    for (final face in FacePosition.values) {
+      final expectedColor = face.solvedCenterColor;
+      for (int row = 0; row < size; row++) {
+        for (int col = 0; col < size; col++) {
+          if (getColor(face, row, col) != expectedColor) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  int _getIndex(FacePosition face, int row, int col) {
+    return face.index * stickersPerFace + row * size + col;
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! CubeModel) return false;
+    if (size != other.size) return false;
+    for (int i = 0; i < _state.length; i++) {
+      if (_state[i] != other._state[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(size, Object.hashAll(_state));
+}
+
+================================================================================
+FILE: lib/domain/algorithms/cuber_solver.dart
+(This converts our cube to facelet string for the cuber package)
+================================================================================
+
+import 'package:cuber/cuber.dart' as cuber;
+import '../models/cube_model.dart';
+import '../models/solution.dart';
+import '../models/move.dart';
+import '../../core/constants/cube_colors.dart';
+
+/// Solver using the cuber package (Kociemba two-phase algorithm)
+/// Produces optimal or near-optimal solutions (typically 18-25 moves)
+class CuberSolver {
+  String get name => 'Kociemba';
+
+  Future<SolveResult> solve(CubeModel cube) async {
+    if (cube.size != 3) {
+      return const SolveResult.failure('Kociemba solver only supports 3x3 cubes');
+    }
+
+    if (cube.isSolved) {
+      return SolveResult.success(Solution(
+        moves: [],
+        algorithm: name,
+        computeTime: Duration.zero,
+      ));
+    }
+
+    final stopwatch = Stopwatch()..start();
+
+    try {
+      // Convert our cube model to cuber's facelet string
+      final faceletString = _cubeToFaceletString(cube);
+      print('DEBUG: Facelet string: $faceletString');
+      print('DEBUG: Facelet length: ${faceletString.length}');
+
+      // Validate facelet string format
+      if (faceletString.length != 54) {
+        return SolveResult.failure(
+            'Invalid facelet string length: ${faceletString.length} (expected 54)');
+      }
+
+      // Check center colors are correct
+      final centers = [
+        faceletString[4],   // U center
+        faceletString[13],  // R center
+        faceletString[22],  // F center
+        faceletString[31],  // D center
+        faceletString[40],  // L center
+        faceletString[49],  // B center
+      ];
+      print('DEBUG: Centers: ${centers.join(", ")} (should be U,R,F,D,L,B)');
+
+      // Create cuber Cube from facelet string
+      cuber.Cube cuberCube;
+      try {
+        cuberCube = cuber.Cube.from(faceletString);
+        print('DEBUG: Cube created successfully from facelet string');
+      } catch (e) {
+        print('DEBUG: Failed to create cube: $e');
+        return SolveResult.invalidCube(
+            'Invalid cube state: $e. Please check your sticker colors.');
+      }
+
+      // Solve with reasonable timeout
+      print('DEBUG: Starting solve...');
+      final solution = cuberCube.solve(
+        maxDepth: 25,
+        timeout: const Duration(seconds: 30),
+      );
+
+      stopwatch.stop();
+
+      if (solution == null) {
+        print('DEBUG: Solver returned null (no solution found)');
+        return const SolveResult.invalidCube(
+            'Could not solve cube. The cube state may be physically impossible. '
+            'Check that no stickers have been swapped or peeled.');
+      }
+
+      // Convert cuber moves to our Move format
+      final moves = _convertMoves(solution.algorithm.moves);
+      print('DEBUG: Solution found: ${moves.length} moves');
+      print('DEBUG: Solution: ${solution.algorithm}');
+
+      return SolveResult.success(Solution(
+        moves: moves,
+        algorithm: name,
+        computeTime: stopwatch.elapsed,
+      ));
+    } catch (e, stackTrace) {
+      stopwatch.stop();
+      print('DEBUG: Solver error: $e');
+      print('DEBUG: Stack trace: $stackTrace');
+      return SolveResult.failure('Solver error: $e');
+    }
+  }
+
+  /// Convert our CubeModel to cuber's facelet string format
+  /// cuber order: U(9) R(9) F(9) D(9) L(9) B(9) = 54 chars
+  /// Each char is the face letter that sticker belongs to
+  String _cubeToFaceletString(CubeModel cube) {
+    final buffer = StringBuffer();
+
+    // cuber face order: U, R, F, D, L, B
+    final faceOrder = [
+      FacePosition.up,
+      FacePosition.right,
+      FacePosition.front,
+      FacePosition.down,
+      FacePosition.left,
+      FacePosition.back,
+    ];
+
+    for (final face in faceOrder) {
+      for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+          // Back face needs 180 degree rotation (both row AND col reversal)
+          // We store Back face as seen from front, but Kociemba expects it
+          // as seen from behind the cube
+          final effectiveRow = (face == FacePosition.back) ? (2 - row) : row;
+          final effectiveCol = (face == FacePosition.back) ? (2 - col) : col;
+          final color = cube.getColor(face, effectiveRow, effectiveCol);
+          buffer.write(_colorToFaceLetter(color));
+        }
+      }
+    }
+
+    return buffer.toString();
+  }
+
+  /// Map color to the face letter it belongs to in solved state
+  String _colorToFaceLetter(CubeColor color) {
+    switch (color) {
+      case CubeColor.white:
+        return 'U'; // White = Up face
+      case CubeColor.yellow:
+        return 'D'; // Yellow = Down face
+      case CubeColor.green:
+        return 'F'; // Green = Front face
+      case CubeColor.blue:
+        return 'B'; // Blue = Back face
+      case CubeColor.orange:
+        return 'L'; // Orange = Left face
+      case CubeColor.red:
+        return 'R'; // Red = Right face
+    }
+  }
+
+  /// Convert cuber moves to our Move format
+  List<Move> _convertMoves(List<cuber.Move> cuberMoves) {
+    return cuberMoves.map((m) {
+      final face = _cuberColorToFacePosition(m.color);
+      final direction = _cuberMoveToDirection(m);
+      return Move(face, direction);
+    }).toList();
+  }
+
+  FacePosition _cuberColorToFacePosition(cuber.Color color) {
+    switch (color) {
+      case cuber.Color.up:
+        return FacePosition.up;
+      case cuber.Color.down:
+        return FacePosition.down;
+      case cuber.Color.front:
+        return FacePosition.front;
+      case cuber.Color.bottom: // cuber uses 'bottom' for Back face
+        return FacePosition.back;
+      case cuber.Color.left:
+        return FacePosition.left;
+      case cuber.Color.right:
+        return FacePosition.right;
+    }
+  }
+
+  MoveDirection _cuberMoveToDirection(cuber.Move move) {
+    if (move.double) {
+      return MoveDirection.double;
+    } else if (move.inverted) {
+      return MoveDirection.counterClockwise;
+    } else {
+      return MoveDirection.clockwise;
+    }
+  }
+
+  /// Debug: Get facelet string without solving (for comparison)
+  String debugGetFaceletString(CubeModel cube) {
+    return _cubeToFaceletString(cube);
+  }
+}
+
+================================================================================
+FILE: lib/domain/algorithms/kociemba_solver.dart
+(This applies moves to cube - used for scrambling and solution playback)
+================================================================================
+
+import 'dart:isolate';
+import '../models/cube_model.dart';
+import '../models/solution.dart';
+import '../models/move.dart';
+import '../../core/constants/cube_colors.dart';
+import 'solver_interface.dart';
+
+/// Kociemba two-phase algorithm solver for 3x3 cubes
+/// This is a simplified implementation that produces valid solutions
+/// For production, consider using a full Kociemba implementation
+class KociembaSolver implements CubeSolver {
+  @override
+  String get name => 'Kociemba';
+
+  @override
+  List<int> get supportedSizes => [3];
+
+  @override
+  bool supports(int size) => supportedSizes.contains(size);
+
+  @override
+  Future<SolveResult> solve(CubeModel cube) async {
+    if (cube.size != 3) {
+      return const SolveResult.failure('Kociemba solver only supports 3x3 cubes');
+    }
+
+    if (cube.isSolved) {
+      return SolveResult.success(Solution(
+        moves: [],
+        algorithm: name,
+        computeTime: Duration.zero,
+      ));
+    }
+
+    // Run solver in isolate to prevent UI blocking
+    final stopwatch = Stopwatch()..start();
+
+    try {
+      final solution = await Isolate.run(() => _solveInIsolate(cube));
+      stopwatch.stop();
+
+      if (solution == null) {
+        return const SolveResult.invalidCube('Could not find a valid solution. Please check your cube input.');
+      }
+
+      return SolveResult.success(Solution(
+        moves: solution,
+        algorithm: name,
+        computeTime: stopwatch.elapsed,
+      ));
+    } catch (e) {
+      stopwatch.stop();
+      return SolveResult.failure('Solver error: $e');
+    }
+  }
+
+  /// Solver implementation that runs in isolate
+  static List<Move>? _solveInIsolate(CubeModel cube) {
+    // Use IDA* search with basic heuristics
+    // This is a simplified solver - full Kociemba is much more complex
+
+    final solver = _SimpleSolver(cube);
+    return solver.solve();
+  }
+}
+
+/// Simplified cube solver using iterative deepening
+class _SimpleSolver {
+  final CubeModel initialCube;
+  static const int maxDepth = 25;
+
+  _SimpleSolver(this.initialCube);
+
+  List<Move>? solve() {
+    // Iterative deepening search
+    for (int depth = 0; depth <= maxDepth; depth++) {
+      final result = _search(initialCube.copy(), [], depth);
+      if (result != null) {
+        return result;
+      }
+    }
+    return null;
+  }
+
+  List<Move>? _search(CubeModel cube, List<Move> moves, int depth) {
+    if (cube.isSolved) {
+      return moves;
+    }
+
+    if (depth == 0) {
+      return null;
+    }
+
+    // Get previous move to avoid redundant sequences
+    final lastMove = moves.isEmpty ? null : moves.last;
+
+    // Try all possible moves
+    for (final face in FacePosition.values) {
+      // Prune redundant moves (same face twice in a row)
+      if (lastMove != null && lastMove.face == face) {
+        continue;
+      }
+
+      // Prune opposite face moves (e.g., R then L can be reordered)
+      if (lastMove != null && _isOppositeFace(lastMove.face, face) && face.index > lastMove.face.index) {
+        continue;
+      }
+
+      for (final direction in MoveDirection.values) {
+        final move = Move(face, direction);
+        final newCube = _applyMove(cube.copy(), move);
+        final newMoves = [...moves, move];
+
+        final result = _search(newCube, newMoves, depth - 1);
+        if (result != null) {
+          return result;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  bool _isOppositeFace(FacePosition f1, FacePosition f2) {
+    return f1.opposite == f2;
+  }
+
+  /// Apply a move to a cube state
+  CubeModel _applyMove(CubeModel cube, Move move) {
+    final face = move.face;
+    final direction = move.direction;
+
+    // Rotate the face itself
+    _rotateFace(cube, face, direction);
+
+    // Rotate the adjacent stickers
+    _rotateAdjacentStickers(cube, face, direction);
+
+    return cube;
+  }
+
+  void _rotateFace(CubeModel cube, FacePosition face, MoveDirection direction) {
+    final faceColors = cube.getFace(face);
+    final rotated = _rotateMatrix(faceColors, direction);
+    cube.setFace(face, rotated);
+  }
+
+  List<List<CubeColor>> _rotateMatrix(
+      List<List<CubeColor>> matrix, MoveDirection direction) {
+    final n = matrix.length;
+    final result = List.generate(n, (i) => List<CubeColor>.filled(n, CubeColor.white));
+
+    switch (direction) {
+      case MoveDirection.clockwise:
+        for (int i = 0; i < n; i++) {
+          for (int j = 0; j < n; j++) {
+            result[j][n - 1 - i] = matrix[i][j];
+          }
+        }
+        break;
+      case MoveDirection.counterClockwise:
+        for (int i = 0; i < n; i++) {
+          for (int j = 0; j < n; j++) {
+            result[n - 1 - j][i] = matrix[i][j];
+          }
+        }
+        break;
+      case MoveDirection.double:
+        for (int i = 0; i < n; i++) {
+          for (int j = 0; j < n; j++) {
+            result[n - 1 - i][n - 1 - j] = matrix[i][j];
+          }
+        }
+        break;
+    }
+
+    return result;
+  }
+
+  void _rotateAdjacentStickers(
+      CubeModel cube, FacePosition face, MoveDirection direction) {
+    // Get the adjacent edges for this face
+    final adjacency = _getAdjacentEdges(face);
+
+    // Number of rotations - the copy loop does a left-shift, so:
+    // - Clockwise needs 3 left-shifts (= 1 right-shift)
+    // - Counter-clockwise needs 1 left-shift
+    final rotations = switch (direction) {
+      MoveDirection.clockwise => 3,
+      MoveDirection.counterClockwise => 1,
+      MoveDirection.double => 2,
+    };
+
+    for (int r = 0; r < rotations; r++) {
+      // Save the first edge
+      final temp = <CubeColor>[];
+      for (final pos in adjacency[0]) {
+        temp.add(cube.getColor(pos.$1, pos.$2, pos.$3));
+      }
+
+      // Rotate edges
+      for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+          final srcPos = adjacency[i + 1][j];
+          final dstPos = adjacency[i][j];
+          cube.setColor(dstPos.$1, dstPos.$2, dstPos.$3,
+              cube.getColor(srcPos.$1, srcPos.$2, srcPos.$3));
+        }
+      }
+
+      // Place saved edge
+      for (int j = 0; j < 3; j++) {
+        final dstPos = adjacency[3][j];
+        cube.setColor(dstPos.$1, dstPos.$2, dstPos.$3, temp[j]);
+      }
+    }
+  }
+
+  /// Get the 4 adjacent edges for a face rotation
+  /// Each edge is 3 stickers, returned in clockwise order
+  List<List<(FacePosition, int, int)>> _getAdjacentEdges(FacePosition face) {
+    switch (face) {
+      case FacePosition.up:
+        return [
+          [(FacePosition.back, 0, 2), (FacePosition.back, 0, 1), (FacePosition.back, 0, 0)],
+          [(FacePosition.right, 0, 2), (FacePosition.right, 0, 1), (FacePosition.right, 0, 0)],
+          [(FacePosition.front, 0, 2), (FacePosition.front, 0, 1), (FacePosition.front, 0, 0)],
+          [(FacePosition.left, 0, 2), (FacePosition.left, 0, 1), (FacePosition.left, 0, 0)],
+        ];
+      case FacePosition.down:
+        return [
+          [(FacePosition.front, 2, 0), (FacePosition.front, 2, 1), (FacePosition.front, 2, 2)],
+          [(FacePosition.right, 2, 0), (FacePosition.right, 2, 1), (FacePosition.right, 2, 2)],
+          [(FacePosition.back, 2, 0), (FacePosition.back, 2, 1), (FacePosition.back, 2, 2)],
+          [(FacePosition.left, 2, 0), (FacePosition.left, 2, 1), (FacePosition.left, 2, 2)],
+        ];
+      case FacePosition.front:
+        return [
+          [(FacePosition.up, 2, 0), (FacePosition.up, 2, 1), (FacePosition.up, 2, 2)],
+          [(FacePosition.right, 0, 0), (FacePosition.right, 1, 0), (FacePosition.right, 2, 0)],
+          [(FacePosition.down, 0, 2), (FacePosition.down, 0, 1), (FacePosition.down, 0, 0)],
+          [(FacePosition.left, 2, 2), (FacePosition.left, 1, 2), (FacePosition.left, 0, 2)],
+        ];
+      case FacePosition.back:
+        return [
+          [(FacePosition.up, 0, 2), (FacePosition.up, 0, 1), (FacePosition.up, 0, 0)],
+          [(FacePosition.left, 0, 0), (FacePosition.left, 1, 0), (FacePosition.left, 2, 0)],
+          [(FacePosition.down, 2, 0), (FacePosition.down, 2, 1), (FacePosition.down, 2, 2)],
+          [(FacePosition.right, 2, 2), (FacePosition.right, 1, 2), (FacePosition.right, 0, 2)],
+        ];
+      case FacePosition.left:
+        return [
+          [(FacePosition.up, 0, 0), (FacePosition.up, 1, 0), (FacePosition.up, 2, 0)],
+          [(FacePosition.front, 0, 0), (FacePosition.front, 1, 0), (FacePosition.front, 2, 0)],
+          [(FacePosition.down, 0, 0), (FacePosition.down, 1, 0), (FacePosition.down, 2, 0)],
+          [(FacePosition.back, 2, 2), (FacePosition.back, 1, 2), (FacePosition.back, 0, 2)],
+        ];
+      case FacePosition.right:
+        return [
+          [(FacePosition.up, 2, 2), (FacePosition.up, 1, 2), (FacePosition.up, 0, 2)],
+          [(FacePosition.back, 0, 0), (FacePosition.back, 1, 0), (FacePosition.back, 2, 0)],
+          [(FacePosition.down, 2, 2), (FacePosition.down, 1, 2), (FacePosition.down, 0, 2)],
+          [(FacePosition.front, 2, 2), (FacePosition.front, 1, 2), (FacePosition.front, 0, 2)],
+        ];
+    }
+  }
+}
+
+/// Apply a move to a cube and return the new state
+CubeModel applyMove(CubeModel cube, Move move) {
+  final solver = _SimpleSolver(cube);
+  return solver._applyMove(cube.copy(), move);
+}
+
+/// Apply a sequence of moves
+CubeModel applyMoves(CubeModel cube, List<Move> moves) {
+  var result = cube.copy();
+  for (final move in moves) {
+    result = applyMove(result, move);
+  }
+  return result;
+}
+
+================================================================================
+FILE: lib/presentation/providers/cube_provider.dart
+================================================================================
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../../core/constants/cube_colors.dart';
+import '../../core/utils/cube_validator.dart';
+import '../../domain/models/cube_model.dart';
+import '../../domain/models/move.dart';
+import '../../domain/models/solution.dart';
+import '../../domain/algorithms/cuber_solver.dart';
+import '../../domain/algorithms/kociemba_solver.dart';
+
+/// State for the cube input and solving
+class CubeProvider extends ChangeNotifier {
+  CubeModel _cube = CubeModel.blank(3);
+  CubeColor _selectedColor = CubeColor.white;
+  CubeValidationResult? _validationResult;
+  Solution? _solution;
+  bool _isSolving = false;
+  String? _solveError;
+  int _currentStep = 0;
+  bool _isPlaying = false;
+
+  // Getters
+  CubeModel get cube => _cube;
+  CubeColor get selectedColor => _selectedColor;
+  CubeValidationResult? get validationResult => _validationResult;
+  Solution? get solution => _solution;
+  bool get isSolving => _isSolving;
+  String? get solveError => _solveError;
+  int get currentStep => _currentStep;
+  bool get isPlaying => _isPlaying;
+
+  bool get hasValidCube => _validationResult?.isValid ?? false;
+  bool get hasSolution => _solution != null;
+  bool get canSolve => !_isSolving && _cube.hasValidColorCounts;
+  Move? get currentMove => _solution?.getMoveAt(_currentStep);
+  int get totalSteps => _solution?.moveCount ?? 0;
+  bool get isAtStart => _currentStep == 0;
+  bool get isAtEnd => _solution == null || _currentStep >= totalSteps;
+
+  /// Reset to a blank cube
+  void resetCube() {
+    _cube = CubeModel.blank(3);
+    _validationResult = null;
+    _solution = null;
+    _solveError = null;
+    _currentStep = 0;
+    _isPlaying = false;
+    notifyListeners();
+  }
+
+  /// Reset to a solved cube (for testing)
+  void setSolvedCube() {
+    _cube = CubeModel.solved(3);
+    _validationResult = null;
+    _solution = null;
+    _solveError = null;
+    _currentStep = 0;
+    _isPlaying = false;
+    notifyListeners();
+  }
+
+  /// Select a color for painting
+  void selectColor(CubeColor color) {
+    _selectedColor = color;
+    notifyListeners();
+  }
+
+  /// Set color at a specific position
+  /// Note: Center stickers are protected and cannot be changed
+  void setColorAt(FacePosition face, int row, int col, CubeColor color) {
+    // Block changing center stickers
+    if (_cube.isCenterPosition(row, col)) {
+      return; // Centers are locked
+    }
+
+    _cube.setColor(face, row, col, color);
+    _validationResult = null; // Invalidate validation
+    _solution = null; // Clear any previous solution
+    _solveError = null;
+    notifyListeners();
+  }
+
+  /// Paint with selected color (allows overpainting to fix mistakes)
+  /// Center stickers are LOCKED and cannot be changed
+  void paintAt(FacePosition face, int row, int col) {
+    // Block painting on center stickers - they are locked
+    if (_cube.isCenterPosition(row, col)) {
+      return; // Centers are pre-set and cannot be changed
+    }
+
+    final currentColor = _cube.getColor(face, row, col);
+    if (currentColor == _selectedColor) {
+      // Same color, nothing to do
+      return;
+    }
+
+    // Always allow painting - user needs to be able to fix mistakes
+    // Even if a color is at 9/9, they may need to overpaint to correct errors
+    // The solve button is disabled until all colors are exactly 9
+    setColorAt(face, row, col, _selectedColor);
+  }
+
+  /// Validate the current cube state
+  void validateCube() {
+    _validationResult = CubeValidator.validate3x3(_cube);
+    notifyListeners();
+  }
+
+  /// Solve the cube
+  Future<void> solveCube() async {
+    if (_isSolving) return;
+
+    _isSolving = true;
+    _solveError = null;
+    _solution = null;
+    _currentStep = 0;
+    notifyListeners();
+
+    // First validate
+    _validationResult = CubeValidator.validate3x3(_cube);
+    if (!_validationResult!.isValid) {
+      _isSolving = false;
+      _solveError = _validationResult!.errors.join('\n');
+      notifyListeners();
+      return;
+    }
+
+    // Solve using Kociemba two-phase algorithm (fast and optimal)
+    final solver = CuberSolver();
+    final result = await solver.solve(_cube);
+
+    _isSolving = false;
+
+    if (result.hasSolution) {
+      _solution = result.solution;
+      _solveError = null;
+    } else {
+      _solution = null;
+      _solveError = result.error ?? 'Unknown error';
+    }
+
+    notifyListeners();
+  }
+
+  /// Go to next step
+  void nextStep() {
+    if (_solution != null && _currentStep < _solution!.moveCount) {
+      _currentStep++;
+      notifyListeners();
+    }
+  }
+
+  /// Go to previous step
+  void previousStep() {
+    if (_currentStep > 0) {
+      _currentStep--;
+      notifyListeners();
+    }
+  }
+
+  /// Go to specific step
+  void goToStep(int step) {
+    if (_solution != null && step >= 0 && step <= _solution!.moveCount) {
+      _currentStep = step;
+      notifyListeners();
+    }
+  }
+
+  /// Start/stop auto-play
+  void togglePlay() {
+    _isPlaying = !_isPlaying;
+    notifyListeners();
+  }
+
+  /// Stop playing
+  void stopPlay() {
+    _isPlaying = false;
+    notifyListeners();
+  }
+
+  /// Get cube state at current step (for 3D visualization)
+  CubeModel getCubeAtCurrentStep() {
+    if (_solution == null || _currentStep == 0) {
+      return _cube;
+    }
+
+    // Apply moves up to current step
+    var result = _cube.copy();
+    for (int i = 0; i < _currentStep; i++) {
+      final move = _solution!.moves[i];
+      result = applyMove(result, move);
+    }
+    return result;
+  }
+
+  /// Generate a random scramble
+  void generateScramble() {
+    _cube = CubeModel.solved(3);
+
+    // Apply 20 random moves
+    final random = DateTime.now().millisecondsSinceEpoch;
+    final faces = FacePosition.values;
+    final directions = MoveDirection.values;
+
+    FacePosition? lastFace;
+    for (int i = 0; i < 20; i++) {
+      FacePosition face;
+      do {
+        face = faces[(random + i * 7) % 6];
+      } while (face == lastFace);
+
+      final direction = directions[(random + i * 11) % 3];
+      final move = Move(face, direction);
+      _cube = applyMove(_cube, move);
+      lastFace = face;
+    }
+
+    _validationResult = null;
+    _solution = null;
+    _solveError = null;
+    _currentStep = 0;
+    notifyListeners();
+  }
+
+  /// Save current cube state to persistent storage
+  Future<bool> saveCubeState({String name = 'default'}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final stateString = _cubeToString(_cube);
+      await prefs.setString('saved_cube_$name', stateString);
+      print('DEBUG: Saved cube state "$name": $stateString');
+      return true;
+    } catch (e) {
+      print('DEBUG: Failed to save cube: $e');
+      return false;
+    }
+  }
+
+  /// Load cube state from persistent storage
+  Future<bool> loadCubeState({String name = 'default'}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final stateString = prefs.getString('saved_cube_$name');
+      if (stateString == null) {
+        print('DEBUG: No saved cube found with name "$name"');
+        return false;
+      }
+      _cube = _stringToCube(stateString);
+
+      // Fix centers to correct colors (in case old saves have wrong centers)
+      _fixCenterColors();
+
+      _validationResult = null;
+      _solution = null;
+      _solveError = null;
+      _currentStep = 0;
+      print('DEBUG: Loaded cube state "$name": $stateString');
+      notifyListeners();
+      return true;
+    } catch (e) {
+      print('DEBUG: Failed to load cube: $e');
+      return false;
+    }
+  }
+
+  /// Ensure all center stickers have the correct colors
+  void _fixCenterColors() {
+    if (_cube.size != 3) return;
+
+    final center = _cube.size ~/ 2;
+    for (final face in FacePosition.values) {
+      final correctColor = face.solvedCenterColor;
+      // Directly set the center (bypass the protection for internal use)
+      _cube.setColor(face, center, center, correctColor);
+    }
+  }
+
+  /// Get list of saved cube names
+  Future<List<String>> getSavedCubeNames() async {
+    final prefs = await SharedPreferences.getInstance();
+    final keys = prefs.getKeys();
+    return keys
+        .where((k) => k.startsWith('saved_cube_'))
+        .map((k) => k.replaceFirst('saved_cube_', ''))
+        .toList();
+  }
+
+  /// Delete a saved cube state
+  Future<bool> deleteSavedCube(String name) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('saved_cube_$name');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /// Debug: Print facelet string for current cube
+  void debugPrintFaceletString() {
+    final solver = CuberSolver();
+    final faceletString = solver.debugGetFaceletString(_cube);
+    print('=== DEBUG FACELET STRING ===');
+    print('Current cube facelet: $faceletString');
+    print('Expected solved:      UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB');
+    print('');
+    // Print face by face
+    print('U face: ${faceletString.substring(0, 9)}');
+    print('R face: ${faceletString.substring(9, 18)}');
+    print('F face: ${faceletString.substring(18, 27)}');
+    print('D face: ${faceletString.substring(27, 36)}');
+    print('L face: ${faceletString.substring(36, 45)}');
+    print('B face: ${faceletString.substring(45, 54)}');
+    print('============================');
+  }
+
+  /// Convert cube to string for storage (54 color indices)
+  String _cubeToString(CubeModel cube) {
+    final buffer = StringBuffer();
+    for (final face in FacePosition.values) {
+      for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+          buffer.write(cube.getColor(face, row, col).index);
+        }
+      }
+    }
+    return buffer.toString();
+  }
+
+  /// Convert string back to cube
+  CubeModel _stringToCube(String s) {
+    final cube = CubeModel.blank(3);
+    int i = 0;
+    for (final face in FacePosition.values) {
+      for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+          final colorIndex = int.parse(s[i]);
+          cube.setColor(face, row, col, CubeColor.values[colorIndex]);
+          i++;
+        }
+      }
+    }
+    return cube;
+  }
+}
+
+================================================================================
+END OF FILE
+================================================================================

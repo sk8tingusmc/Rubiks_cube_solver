@@ -1,0 +1,1413 @@
+================================================================================
+RUBIK'S CUBE SOLVER - COLOR DETECTION SYSTEM
+================================================================================
+
+OVERVIEW:
+---------
+Camera-based color detection for scanning Rubik's cube faces. Uses CIE Lab
+color space with deltaE2000 for perceptually accurate color matching.
+
+KEY FEATURES:
+- Lab color space (perceptually uniform) instead of HSV
+- deltaE2000 algorithm for color distance calculation
+- Center sticker calibration - uses each face's center as color prototype
+- Median sampling with GLARE FILTERING (robust to specular highlights)
+- HSV-based disambiguation for green/orange edge cases
+- Confidence scoring with visual feedback for uncertain detections
+- Center cell forced to known color (not guessed)
+- Low confidence (<0.7) shows as "?" instead of wrong color
+
+SCAN FLOW:
+1. User scans FRONT face (green center)
+2. Sample all 9 RGB patches using median sampling (filters glare pixels)
+3. Calibrate green using center sticker RGB BEFORE classifying
+4. Classify 8 non-center cells using hybrid mode (calibrated + defaults)
+5. For ambiguous green/orange cases, use HSV hue + R/G channel ratio
+6. Center is forced to green (known), not guessed
+7. Low-confidence cells (<70%) show as "?" for manual correction
+8. User confirms or corrects, then moves to next face
+9. Each face adds calibration data, improving accuracy
+
+IMPROVEMENTS (Latest):
+- Tuned Lab prototypes: green more negative 'a' (-65), orange more positive 'a' (+50)
+- Glare filtering: skips pixels with brightness > 0.9 and saturation < 0.2
+- HSV disambiguation: when Lab margin < 12 between green/orange, use hue (60-170=green, <50=orange)
+- RGB channel check: g > r*1.2 = green, r > g*1.1 && hue<50 = orange
+
+KNOWN ISSUES:
+- Very similar cube brands may still need calibration for best results
+- Extreme warm/cool lighting can still cause issues before calibration
+
+================================================================================
+FILE: lib/domain/services/color_detection_service.dart
+================================================================================
+
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import '../../core/constants/cube_colors.dart';
+
+/// Result of detecting a single color
+class DetectedColor {
+  final CubeColor? color; // null if uncertain
+  final double confidence; // 0.0 to 1.0
+  final Color rawRgb; // Original sampled color
+  final double deltaE; // Distance to matched color (lower = better match)
+
+  DetectedColor({
+    required this.color,
+    required this.confidence,
+    required this.rawRgb,
+    this.deltaE = 0.0,
+  });
+}
+
+/// CIE Lab color representation
+class LabColor {
+  final double l; // Lightness: 0-100
+  final double a; // Green-Red: -128 to 127
+  final double b; // Blue-Yellow: -128 to 127
+
+  const LabColor(this.l, this.a, this.b);
+
+  @override
+  String toString() => 'Lab($l, $a, $b)';
+}
+
+/// HSV color representation
+class HsvColor {
+  final double h; // Hue: 0-360
+  final double s; // Saturation: 0-100
+  final double v; // Value/Brightness: 0-100
+
+  HsvColor(this.h, this.s, this.v);
+
+  @override
+  String toString() => 'HSV($h, $s, $v)';
+}
+
+/// Calibrated color prototype from center sticker
+class ColorPrototype {
+  final CubeColor cubeColor;
+  final LabColor labColor;
+  final Color rgbColor;
+
+  ColorPrototype({
+    required this.cubeColor,
+    required this.labColor,
+    required this.rgbColor,
+  });
+}
+
+/// Service for detecting Rubik's cube colors from images
+/// Uses CIE Lab color space with deltaE for accurate color matching
+class ColorDetectionService {
+  /// Calibrated color prototypes from center stickers
+  final Map<CubeColor, ColorPrototype> _calibratedPrototypes = {};
+
+  /// Default Lab color prototypes for standard Rubik's cube colors
+  /// These are used before calibration or as fallback
+  /// Tuned for better green/orange separation under various lighting
+  static const Map<CubeColor, LabColor> _defaultLabColors = {
+    CubeColor.white: LabColor(95.0, 0.0, 0.0),    // Near-white
+    CubeColor.yellow: LabColor(90.0, -5.0, 85.0), // Bright yellow
+    CubeColor.orange: LabColor(62.0, 50.0, 60.0), // Rubik's orange - higher +a (more red)
+    CubeColor.red: LabColor(42.0, 68.0, 42.0),    // Rubik's red - higher +a
+    CubeColor.green: LabColor(50.0, -65.0, 25.0), // Rubik's green - more negative a, less yellow
+    CubeColor.blue: LabColor(32.0, 20.0, -60.0),  // Rubik's blue
+  };
+
+  /// Check if we have calibrated prototypes
+  bool get isCalibrated => _calibratedPrototypes.isNotEmpty;
+
+  /// Clear calibration data
+  void clearCalibration() {
+    _calibratedPrototypes.clear();
+  }
+
+  /// Calibrate with center sticker color
+  void calibrateColor(CubeColor cubeColor, int r, int g, int b) {
+    final lab = rgbToLab(r, g, b);
+    _calibratedPrototypes[cubeColor] = ColorPrototype(
+      cubeColor: cubeColor,
+      labColor: lab,
+      rgbColor: Color.fromARGB(255, r, g, b),
+    );
+  }
+
+  /// Convert RGB to XYZ (intermediate for Lab conversion)
+  ({double x, double y, double z}) rgbToXyz(int r, int g, int b) {
+    // Normalize to 0-1 and apply sRGB gamma correction
+    double rf = r / 255.0;
+    double gf = g / 255.0;
+    double bf = b / 255.0;
+
+    // Apply inverse sRGB companding
+    rf = rf > 0.04045 ? math.pow((rf + 0.055) / 1.055, 2.4).toDouble() : rf / 12.92;
+    gf = gf > 0.04045 ? math.pow((gf + 0.055) / 1.055, 2.4).toDouble() : gf / 12.92;
+    bf = bf > 0.04045 ? math.pow((bf + 0.055) / 1.055, 2.4).toDouble() : bf / 12.92;
+
+    // Scale to 0-100
+    rf *= 100;
+    gf *= 100;
+    bf *= 100;
+
+    // Convert to XYZ using D65 illuminant matrix
+    final x = rf * 0.4124564 + gf * 0.3575761 + bf * 0.1804375;
+    final y = rf * 0.2126729 + gf * 0.7151522 + bf * 0.0721750;
+    final z = rf * 0.0193339 + gf * 0.1191920 + bf * 0.9503041;
+
+    return (x: x, y: y, z: z);
+  }
+
+  /// Convert XYZ to Lab
+  LabColor xyzToLab(double x, double y, double z) {
+    // D65 reference white point
+    const refX = 95.047;
+    const refY = 100.000;
+    const refZ = 108.883;
+
+    double fx = x / refX;
+    double fy = y / refY;
+    double fz = z / refZ;
+
+    // Apply f function
+    const epsilon = 0.008856;
+    const kappa = 903.3;
+
+    fx = fx > epsilon ? math.pow(fx, 1 / 3).toDouble() : (kappa * fx + 16) / 116;
+    fy = fy > epsilon ? math.pow(fy, 1 / 3).toDouble() : (kappa * fy + 16) / 116;
+    fz = fz > epsilon ? math.pow(fz, 1 / 3).toDouble() : (kappa * fz + 16) / 116;
+
+    final l = 116 * fy - 16;
+    final a = 500 * (fx - fy);
+    final b = 200 * (fy - fz);
+
+    return LabColor(l, a, b);
+  }
+
+  /// Convert RGB directly to Lab
+  LabColor rgbToLab(int r, int g, int b) {
+    final xyz = rgbToXyz(r, g, b);
+    return xyzToLab(xyz.x, xyz.y, xyz.z);
+  }
+
+  /// Calculate deltaE2000 (CIEDE2000) - most accurate color difference formula
+  double deltaE2000(LabColor lab1, LabColor lab2) {
+    final l1 = lab1.l, a1 = lab1.a, b1 = lab1.b;
+    final l2 = lab2.l, a2 = lab2.a, b2 = lab2.b;
+
+    // Calculate C and h
+    final c1 = math.sqrt(a1 * a1 + b1 * b1);
+    final c2 = math.sqrt(a2 * a2 + b2 * b2);
+    final cAvg = (c1 + c2) / 2;
+
+    final cAvg7 = math.pow(cAvg, 7);
+    final g = 0.5 * (1 - math.sqrt(cAvg7 / (cAvg7 + math.pow(25, 7))));
+
+    final a1Prime = a1 * (1 + g);
+    final a2Prime = a2 * (1 + g);
+
+    final c1Prime = math.sqrt(a1Prime * a1Prime + b1 * b1);
+    final c2Prime = math.sqrt(a2Prime * a2Prime + b2 * b2);
+
+    double h1Prime = math.atan2(b1, a1Prime) * 180 / math.pi;
+    if (h1Prime < 0) h1Prime += 360;
+
+    double h2Prime = math.atan2(b2, a2Prime) * 180 / math.pi;
+    if (h2Prime < 0) h2Prime += 360;
+
+    // Calculate differences
+    final deltaL = l2 - l1;
+    final deltaC = c2Prime - c1Prime;
+
+    double deltaH;
+    if (c1Prime * c2Prime == 0) {
+      deltaH = 0;
+    } else {
+      double dhPrime = h2Prime - h1Prime;
+      if (dhPrime > 180) dhPrime -= 360;
+      if (dhPrime < -180) dhPrime += 360;
+      deltaH = 2 * math.sqrt(c1Prime * c2Prime) * math.sin(dhPrime * math.pi / 360);
+    }
+
+    // Calculate averages
+    final lAvg = (l1 + l2) / 2;
+    final cAvgPrime = (c1Prime + c2Prime) / 2;
+
+    double hAvgPrime;
+    if (c1Prime * c2Prime == 0) {
+      hAvgPrime = h1Prime + h2Prime;
+    } else {
+      if ((h1Prime - h2Prime).abs() <= 180) {
+        hAvgPrime = (h1Prime + h2Prime) / 2;
+      } else if (h1Prime + h2Prime < 360) {
+        hAvgPrime = (h1Prime + h2Prime + 360) / 2;
+      } else {
+        hAvgPrime = (h1Prime + h2Prime - 360) / 2;
+      }
+    }
+
+    // Calculate T
+    final t = 1 -
+        0.17 * math.cos((hAvgPrime - 30) * math.pi / 180) +
+        0.24 * math.cos(2 * hAvgPrime * math.pi / 180) +
+        0.32 * math.cos((3 * hAvgPrime + 6) * math.pi / 180) -
+        0.20 * math.cos((4 * hAvgPrime - 63) * math.pi / 180);
+
+    // Calculate weighting functions
+    final lAvgMinus50Sq = (lAvg - 50) * (lAvg - 50);
+    final sl = 1 + (0.015 * lAvgMinus50Sq) / math.sqrt(20 + lAvgMinus50Sq);
+    final sc = 1 + 0.045 * cAvgPrime;
+    final sh = 1 + 0.015 * cAvgPrime * t;
+
+    final cAvgPrime7 = math.pow(cAvgPrime, 7);
+    final rc = 2 * math.sqrt(cAvgPrime7 / (cAvgPrime7 + math.pow(25, 7)));
+
+    final hAvgPrimeMinus275 = hAvgPrime - 275;
+    final rt = -math.sin(2 * hAvgPrimeMinus275 * math.pi / 180 / 25) * rc;
+
+    // Calculate final deltaE2000
+    final deltaE = math.sqrt(
+      math.pow(deltaL / sl, 2) +
+      math.pow(deltaC / sc, 2) +
+      math.pow(deltaH / sh, 2) +
+      rt * (deltaC / sc) * (deltaH / sh)
+    );
+
+    return deltaE;
+  }
+
+  /// Converts RGB to HSV (still useful for some checks)
+  HsvColor rgbToHsv(int r, int g, int b) {
+    final rf = r / 255.0;
+    final gf = g / 255.0;
+    final bf = b / 255.0;
+
+    final maxC = math.max(rf, math.max(gf, bf));
+    final minC = math.min(rf, math.min(gf, bf));
+    final delta = maxC - minC;
+
+    double h = 0;
+    if (delta != 0) {
+      if (maxC == rf) {
+        h = 60 * (((gf - bf) / delta) % 6);
+      } else if (maxC == gf) {
+        h = 60 * ((bf - rf) / delta + 2);
+      } else {
+        h = 60 * ((rf - gf) / delta + 4);
+      }
+    }
+    if (h < 0) h += 360;
+
+    final s = maxC == 0 ? 0.0 : (delta / maxC) * 100;
+    final v = maxC * 100;
+
+    return HsvColor(h, s, v);
+  }
+
+  /// Classifies an RGB color to a CubeColor using Lab color space and deltaE2000
+  DetectedColor classifyColor(int r, int g, int b) {
+    final rawRgb = Color.fromARGB(255, r, g, b);
+    final sampleLab = rgbToLab(r, g, b);
+    final hsv = rgbToHsv(r, g, b);
+
+    // Quick check for very dark colors (unreliable)
+    if (hsv.v < 15) {
+      return DetectedColor(
+        color: null,
+        confidence: 0.0,
+        rawRgb: rawRgb,
+        deltaE: 100.0,
+      );
+    }
+
+    // Find best matching color using deltaE2000
+    CubeColor? bestColor;
+    double bestDeltaE = double.infinity;
+    double secondBestDeltaE = double.infinity;
+    CubeColor? secondBestColor;
+
+    for (final cubeColor in CubeColor.values) {
+      // Use calibrated prototype if available, otherwise default
+      final prototype = _calibratedPrototypes[cubeColor];
+      final refLab = prototype?.labColor ?? _defaultLabColors[cubeColor]!;
+
+      final dE = deltaE2000(sampleLab, refLab);
+
+      if (dE < bestDeltaE) {
+        secondBestDeltaE = bestDeltaE;
+        secondBestColor = bestColor;
+        bestDeltaE = dE;
+        bestColor = cubeColor;
+      } else if (dE < secondBestDeltaE) {
+        secondBestDeltaE = dE;
+        secondBestColor = cubeColor;
+      }
+    }
+
+    // HSV-based disambiguation for green/orange confusion
+    // This is the most common confusion under warm lighting
+    final margin = secondBestDeltaE - bestDeltaE;
+    if (margin < 12 &&
+        ((bestColor == CubeColor.green && secondBestColor == CubeColor.orange) ||
+         (bestColor == CubeColor.orange && secondBestColor == CubeColor.green))) {
+      // Use HSV hue to disambiguate:
+      // Green hue: 80-160 degrees
+      // Orange hue: 10-45 degrees
+      if (hsv.h >= 60 && hsv.h <= 170) {
+        // Hue is clearly in green range
+        bestColor = CubeColor.green;
+        bestDeltaE = bestColor == CubeColor.green ? bestDeltaE : secondBestDeltaE;
+      } else if (hsv.h <= 50 || hsv.h >= 340) {
+        // Hue is clearly in orange/red range
+        bestColor = CubeColor.orange;
+        bestDeltaE = bestColor == CubeColor.orange ? bestDeltaE : secondBestDeltaE;
+      }
+      // Also check: green has more G channel than R
+      if (g > r * 1.2) {
+        bestColor = CubeColor.green;
+      } else if (r > g * 1.1 && hsv.h < 50) {
+        bestColor = CubeColor.orange;
+      }
+    }
+
+    // Calculate confidence based on:
+    // 1. Absolute deltaE (lower = better)
+    // 2. Margin between best and second best (larger = more confident)
+    double confidence;
+
+    if (bestDeltaE < 10) {
+      // Excellent match
+      confidence = 0.95;
+    } else if (bestDeltaE < 20) {
+      // Good match
+      confidence = 0.85 - (bestDeltaE - 10) * 0.02;
+    } else if (bestDeltaE < 35) {
+      // Acceptable match
+      confidence = 0.65 - (bestDeltaE - 20) * 0.02;
+    } else {
+      // Poor match
+      confidence = 0.3;
+    }
+
+    // Boost confidence if margin is large
+    final margin = secondBestDeltaE - bestDeltaE;
+    if (margin > 15) {
+      confidence = math.min(1.0, confidence + 0.1);
+    } else if (margin < 5) {
+      // Colors are too close - reduce confidence
+      confidence *= 0.7;
+    }
+
+    // If confidence is too low, mark as uncertain
+    if (confidence < 0.5 || bestDeltaE > 45) {
+      return DetectedColor(
+        color: null, // Uncertain
+        confidence: confidence,
+        rawRgb: rawRgb,
+        deltaE: bestDeltaE,
+      );
+    }
+
+    return DetectedColor(
+      color: bestColor,
+      confidence: confidence.clamp(0.0, 1.0),
+      rawRgb: rawRgb,
+      deltaE: bestDeltaE,
+    );
+  }
+
+  /// Classify using only calibrated prototypes (for use after calibration)
+  DetectedColor classifyWithCalibration(int r, int g, int b) {
+    if (!isCalibrated) {
+      return classifyColor(r, g, b);
+    }
+
+    final rawRgb = Color.fromARGB(255, r, g, b);
+    final sampleLab = rgbToLab(r, g, b);
+
+    CubeColor? bestColor;
+    double bestDeltaE = double.infinity;
+    double secondBestDeltaE = double.infinity;
+
+    for (final entry in _calibratedPrototypes.entries) {
+      final dE = deltaE2000(sampleLab, entry.value.labColor);
+      if (dE < bestDeltaE) {
+        secondBestDeltaE = bestDeltaE;
+        bestDeltaE = dE;
+        bestColor = entry.key;
+      } else if (dE < secondBestDeltaE) {
+        secondBestDeltaE = dE;
+      }
+    }
+
+    // With calibration, we can be more strict - colors should match well
+    final margin = secondBestDeltaE - bestDeltaE;
+    double confidence;
+
+    if (bestDeltaE < 15) {
+      confidence = 0.95;
+    } else if (bestDeltaE < 25) {
+      confidence = 0.80;
+    } else if (bestDeltaE < 40) {
+      confidence = 0.60;
+    } else {
+      confidence = 0.30;
+    }
+
+    // Margin boost
+    if (margin > 10) {
+      confidence = math.min(1.0, confidence + 0.1);
+    }
+
+    return DetectedColor(
+      color: bestColor,
+      confidence: confidence.clamp(0.0, 1.0),
+      rawRgb: rawRgb,
+      deltaE: bestDeltaE,
+    );
+  }
+}
+
+================================================================================
+FILE: lib/presentation/screens/camera_scan_screen.dart
+================================================================================
+
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:image/image.dart' as img;
+import 'package:provider/provider.dart';
+import '../../app/theme/app_theme.dart';
+import '../../core/constants/cube_colors.dart';
+import '../../domain/services/color_detection_service.dart';
+import '../providers/cube_provider.dart';
+import '../widgets/camera/color_confirmation.dart';
+
+/// Face capture order with instructions
+class FaceScanInfo {
+  final FacePosition face;
+  final String name;
+  final String instruction;
+  final CubeColor centerColor;
+
+  const FaceScanInfo({
+    required this.face,
+    required this.name,
+    required this.instruction,
+    required this.centerColor,
+  });
+}
+
+/// Camera scan screen for capturing cube faces
+class CameraScanScreen extends StatefulWidget {
+  const CameraScanScreen({super.key});
+
+  @override
+  State<CameraScanScreen> createState() => _CameraScanScreenState();
+}
+
+class _CameraScanScreenState extends State<CameraScanScreen> {
+  final ImagePicker _picker = ImagePicker();
+  final ColorDetectionService _colorService = ColorDetectionService();
+
+  // Face scanning state
+  int _currentFaceIndex = 0;
+  final Map<FacePosition, List<List<CubeColor>>> _scannedFaces = {};
+
+  // Current capture state
+  bool _isProcessing = false;
+  File? _capturedImage;
+  List<List<CubeColor?>>? _detectedColors;
+  List<List<double>>? _confidenceScores; // Confidence for each cell
+  String? _errorMessage;
+
+  // Face order with instructions
+  static const List<FaceScanInfo> _faceOrder = [
+    FaceScanInfo(
+      face: FacePosition.front,
+      name: 'FRONT',
+      instruction: 'Green center facing you',
+      centerColor: CubeColor.green,
+    ),
+    FaceScanInfo(
+      face: FacePosition.right,
+      name: 'RIGHT',
+      instruction: 'Rotate cube left - Red center',
+      centerColor: CubeColor.red,
+    ),
+    FaceScanInfo(
+      face: FacePosition.back,
+      name: 'BACK',
+      instruction: 'Continue rotating - Blue center',
+      centerColor: CubeColor.blue,
+    ),
+    FaceScanInfo(
+      face: FacePosition.left,
+      name: 'LEFT',
+      instruction: 'Continue rotating - Orange center',
+      centerColor: CubeColor.orange,
+    ),
+    FaceScanInfo(
+      face: FacePosition.up,
+      name: 'TOP',
+      instruction: 'Tilt cube back - White center',
+      centerColor: CubeColor.white,
+    ),
+    FaceScanInfo(
+      face: FacePosition.down,
+      name: 'BOTTOM',
+      instruction: 'Flip cube over - Yellow center',
+      centerColor: CubeColor.yellow,
+    ),
+  ];
+
+  Future<void> _captureImage() async {
+    setState(() {
+      _isProcessing = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final XFile? photo = await _picker.pickImage(
+        source: ImageSource.camera,
+        preferredCameraDevice: CameraDevice.rear,
+        imageQuality: 85, // Slightly higher quality for better color detection
+      );
+
+      if (photo == null) {
+        setState(() {
+          _isProcessing = false;
+        });
+        return;
+      }
+
+      // Load and analyze the image
+      final bytes = await photo.readAsBytes();
+      final image = img.decodeImage(bytes);
+
+      if (image == null) {
+        setState(() {
+          _errorMessage = 'Failed to decode image';
+          _isProcessing = false;
+        });
+        return;
+      }
+
+      // Detect colors from the center region (assuming cube is centered)
+      // Pass expected center color so we can calibrate BEFORE classifying
+      final faceInfo = _faceOrder[_currentFaceIndex];
+      final result = _analyzeImage(image, faceInfo.centerColor);
+
+      setState(() {
+        _capturedImage = File(photo.path);
+        _detectedColors = result.colors;
+        _confidenceScores = result.confidences;
+        _isProcessing = false;
+      });
+    } catch (e) {
+      setState(() {
+        _errorMessage = 'Error capturing image: $e';
+        _isProcessing = false;
+      });
+    }
+  }
+
+  ({
+    List<List<CubeColor?>> colors,
+    List<List<double>> confidences,
+    ({int r, int g, int b})? centerRgb,
+  }) _analyzeImage(img.Image image, CubeColor expectedCenterColor) {
+    // Calculate the center square region (assuming cube fills most of frame)
+    final size = image.width < image.height ? image.width : image.height;
+    final centerX = image.width ~/ 2;
+    final centerY = image.height ~/ 2;
+    final gridSize = (size * 0.6).toInt(); // 60% of smaller dimension
+    final startX = centerX - gridSize ~/ 2;
+    final startY = centerY - gridSize ~/ 2;
+    final cellSize = gridSize ~/ 3;
+
+    // 1) First pass: sample all 9 RGBs
+    final samples = List.generate(
+      3,
+      (_) => List.generate(3, (_) => (r: 0, g: 0, b: 0)),
+    );
+
+    for (int row = 0; row < 3; row++) {
+      for (int col = 0; col < 3; col++) {
+        final sampleX = startX + (col * cellSize) + (cellSize ~/ 2);
+        final sampleY = startY + (row * cellSize) + (cellSize ~/ 2);
+        samples[row][col] = _sampleRegionMedian(image, sampleX, sampleY, 12);
+      }
+    }
+
+    final centerRgb = samples[1][1];
+
+    // 2) Calibrate the expected center color BEFORE classifying
+    _colorService.calibrateColor(
+      expectedCenterColor,
+      centerRgb.r,
+      centerRgb.g,
+      centerRgb.b,
+    );
+
+    // 3) Second pass: classify (force center to known color)
+    const lowConfidenceThreshold = 0.7; // same threshold UI uses for warnings
+
+    final colors = <List<CubeColor?>>[];
+    final confidences = <List<double>>[];
+
+    for (int row = 0; row < 3; row++) {
+      final rowColors = <CubeColor?>[];
+      final rowConfidences = <double>[];
+
+      for (int col = 0; col < 3; col++) {
+        // Center is known and fixed - don't guess it
+        if (row == 1 && col == 1) {
+          rowColors.add(expectedCenterColor);
+          rowConfidences.add(1.0);
+          continue;
+        }
+
+        final rgb = samples[row][col];
+
+        // Always use classifyColor (hybrid calibrated+defaults)
+        // Don't use classifyWithCalibration until all 6 are calibrated
+        final detected = _colorService.classifyColor(rgb.r, rgb.g, rgb.b);
+
+        // If low confidence, show as "uncertain" instead of a wrong color
+        final shownColor =
+            (detected.color != null && detected.confidence >= lowConfidenceThreshold)
+                ? detected.color
+                : null;
+
+        rowColors.add(shownColor);
+        rowConfidences.add(detected.confidence);
+      }
+
+      colors.add(rowColors);
+      confidences.add(rowConfidences);
+    }
+
+    return (
+      colors: colors,
+      confidences: confidences,
+      centerRgb: centerRgb,
+    );
+  }
+
+  /// Sample a region using median RGB values (more robust to noise/highlights)
+  /// Filters out glare pixels (very bright with low saturation)
+  ({int r, int g, int b}) _sampleRegionMedian(
+    img.Image image,
+    int centerX,
+    int centerY,
+    int radius,
+  ) {
+    final rValues = <int>[];
+    final gValues = <int>[];
+    final bValues = <int>[];
+
+    for (int dy = -radius; dy <= radius; dy++) {
+      for (int dx = -radius; dx <= radius; dx++) {
+        final x = (centerX + dx).clamp(0, image.width - 1);
+        final y = (centerY + dy).clamp(0, image.height - 1);
+
+        final pixel = image.getPixel(x, y);
+        final r = pixel.r.toInt();
+        final g = pixel.g.toInt();
+        final b = pixel.b.toInt();
+
+        // Filter glare pixels: high brightness + low saturation
+        // Glare appears as very bright, washed-out colors
+        final maxC = [r, g, b].reduce((a, b) => a > b ? a : b);
+        final minC = [r, g, b].reduce((a, b) => a < b ? a : b);
+        final brightness = maxC / 255.0;
+        final saturation = maxC > 0 ? (maxC - minC) / maxC : 0.0;
+
+        // Skip glare pixels: brightness > 0.9 and saturation < 0.2
+        // These are washed-out white-ish pixels from light reflection
+        if (brightness > 0.9 && saturation < 0.2) {
+          continue;
+        }
+
+        rValues.add(r);
+        gValues.add(g);
+        bValues.add(b);
+      }
+    }
+
+    // If we filtered out too many pixels (all glare), use unfiltered center
+    if (rValues.length < 5) {
+      final pixel = image.getPixel(centerX, centerY);
+      return (
+        r: pixel.r.toInt(),
+        g: pixel.g.toInt(),
+        b: pixel.b.toInt(),
+      );
+    }
+
+    // Sort and take median
+    rValues.sort();
+    gValues.sort();
+    bValues.sort();
+
+    final mid = rValues.length ~/ 2;
+    return (
+      r: rValues[mid],
+      g: gValues[mid],
+      b: bValues[mid],
+    );
+  }
+
+  void _retake() {
+    setState(() {
+      _capturedImage = null;
+      _detectedColors = null;
+      _confidenceScores = null;
+      _errorMessage = null;
+    });
+  }
+
+  void _correctColor(int row, int col, CubeColor color) {
+    if (_detectedColors == null) return;
+    setState(() {
+      _detectedColors![row][col] = color;
+      // Mark as high confidence since user manually set it
+      _confidenceScores?[row][col] = 1.0;
+    });
+  }
+
+  void _confirmFace() {
+    if (_detectedColors == null) return;
+
+    // Check all colors are set
+    for (final row in _detectedColors!) {
+      for (final color in row) {
+        if (color == null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Please set all colors before confirming'),
+            ),
+          );
+          return;
+        }
+      }
+    }
+
+    // Store the scanned face
+    final faceInfo = _faceOrder[_currentFaceIndex];
+    _scannedFaces[faceInfo.face] = _detectedColors!.map((row) {
+      return row.map((c) => c!).toList();
+    }).toList();
+
+    // Move to next face or finish
+    if (_currentFaceIndex < _faceOrder.length - 1) {
+      setState(() {
+        _currentFaceIndex++;
+        _capturedImage = null;
+        _detectedColors = null;
+        _confidenceScores = null;
+      });
+    } else {
+      _finishScanning();
+    }
+  }
+
+  void _finishScanning() {
+    // Apply all scanned faces to the cube
+    final cubeProvider = context.read<CubeProvider>();
+
+    for (final entry in _scannedFaces.entries) {
+      final face = entry.key;
+      final colors = entry.value;
+
+      for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+          cubeProvider.setColorAt(face, row, col, colors[row][col]);
+        }
+      }
+    }
+
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final faceInfo = _faceOrder[_currentFaceIndex];
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: Text(_detectedColors != null ? 'Confirm Colors' : 'Scan Cube'),
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        actions: [
+          if (_colorService.isCalibrated)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Chip(
+                label: Text(
+                  '${_colorService.isCalibrated ? _currentFaceIndex : 0} calibrated',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                backgroundColor: Colors.green.withValues(alpha: 0.3),
+              ),
+            ),
+          IconButton(
+            icon: const Icon(Icons.help_outline),
+            onPressed: _showHelp,
+          ),
+        ],
+      ),
+      body: _detectedColors != null
+          ? _buildConfirmationView()
+          : _buildCaptureView(faceInfo),
+    );
+  }
+
+  Widget _buildCaptureView(FaceScanInfo faceInfo) {
+    return Column(
+      children: [
+        // Instructions
+        Container(
+          padding: const EdgeInsets.all(16),
+          color: Colors.black87,
+          child: Column(
+            children: [
+              Text(
+                'Scan ${faceInfo.name} face',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 24,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: faceInfo.centerColor.color,
+                      border: Border.all(color: Colors.white, width: 2),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    faceInfo.instruction,
+                    style: const TextStyle(color: Colors.white70, fontSize: 16),
+                  ),
+                ],
+              ),
+              if (_colorService.isCalibrated) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Calibration active - detection accuracy improved',
+                  style: TextStyle(color: Colors.green, fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        // Main content area
+        Expanded(
+          child: Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (_errorMessage != null) ...[
+                  Icon(Icons.error_outline, color: Colors.red, size: 48),
+                  const SizedBox(height: 16),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 32),
+                    child: Text(
+                      _errorMessage!,
+                      style: const TextStyle(color: Colors.red),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                ] else ...[
+                  // Grid guide preview
+                  Container(
+                    width: 200,
+                    height: 200,
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.white, width: 3),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Column(
+                      children: List.generate(3, (row) {
+                        return Expanded(
+                          child: Row(
+                            children: List.generate(3, (col) {
+                              final isCenter = row == 1 && col == 1;
+                              return Expanded(
+                                child: Container(
+                                  margin: const EdgeInsets.all(2),
+                                  decoration: BoxDecoration(
+                                    color: isCenter
+                                        ? faceInfo.centerColor.color.withValues(alpha: 0.5)
+                                        : Colors.white10,
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: Colors.white30,
+                                      width: 1,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 32),
+                    child: Text(
+                      'Position the cube face so it fills the grid\nGood lighting helps accuracy',
+                      style: TextStyle(color: Colors.white70),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+
+        // Progress and capture button
+        Container(
+          padding: const EdgeInsets.all(24),
+          color: Colors.black87,
+          child: Column(
+            children: [
+              // Progress indicator
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: List.generate(_faceOrder.length, (index) {
+                  final isComplete = _scannedFaces.containsKey(_faceOrder[index].face);
+                  final isCurrent = index == _currentFaceIndex;
+                  return Container(
+                    width: 12,
+                    height: 12,
+                    margin: const EdgeInsets.symmetric(horizontal: 4),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isComplete
+                          ? Colors.green
+                          : isCurrent
+                              ? Colors.white
+                              : Colors.grey,
+                      border: isCurrent
+                          ? Border.all(color: Colors.white, width: 2)
+                          : null,
+                    ),
+                  );
+                }),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '${_currentFaceIndex + 1} of ${_faceOrder.length}',
+                style: const TextStyle(color: Colors.white70),
+              ),
+              const SizedBox(height: 16),
+
+              // Capture button
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: _isProcessing ? null : _captureImage,
+                  icon: _isProcessing
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.camera_alt),
+                  label: Text(_isProcessing ? 'PROCESSING...' : 'TAKE PHOTO'),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.all(16),
+                    backgroundColor: AppTheme.primary,
+                    foregroundColor: Colors.white,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildConfirmationView() {
+    return ColorConfirmation(
+      colors: _detectedColors!,
+      confidences: _confidenceScores,
+      faceName: _faceOrder[_currentFaceIndex].name,
+      onColorChanged: _correctColor,
+      onRetake: _retake,
+      onConfirm: _confirmFace,
+    );
+  }
+
+  void _showHelp() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('How to Scan'),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('1. Hold the cube so one face is clearly visible'),
+            SizedBox(height: 8),
+            Text('2. Make sure lighting is even (no shadows or glare)'),
+            SizedBox(height: 8),
+            Text('3. Center the cube face in frame'),
+            SizedBox(height: 8),
+            Text('4. Tap TAKE PHOTO to capture'),
+            SizedBox(height: 8),
+            Text('5. Cells with orange borders have low confidence - tap to correct'),
+            SizedBox(height: 8),
+            Text('6. Tap CONFIRM to save and move to next face'),
+            SizedBox(height: 12),
+            Text(
+              'Tip: The app calibrates using center stickers for better accuracy on subsequent faces.',
+              style: TextStyle(fontStyle: FontStyle.italic, fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Got it'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+================================================================================
+FILE: lib/presentation/widgets/camera/color_confirmation.dart
+================================================================================
+
+import 'package:flutter/material.dart';
+import '../../../app/theme/app_theme.dart';
+import '../../../core/constants/cube_colors.dart';
+
+/// Widget for confirming and correcting detected colors
+class ColorConfirmation extends StatefulWidget {
+  final List<List<CubeColor?>> colors;
+  final List<List<double>>? confidences; // Optional confidence scores
+  final String faceName;
+  final void Function(int row, int col, CubeColor color) onColorChanged;
+  final VoidCallback onRetake;
+  final VoidCallback onConfirm;
+
+  const ColorConfirmation({
+    super.key,
+    required this.colors,
+    this.confidences,
+    required this.faceName,
+    required this.onColorChanged,
+    required this.onRetake,
+    required this.onConfirm,
+  });
+
+  @override
+  State<ColorConfirmation> createState() => _ColorConfirmationState();
+}
+
+class _ColorConfirmationState extends State<ColorConfirmation> {
+  int? _selectedRow;
+  int? _selectedCol;
+
+  /// Threshold below which we show a warning indicator
+  static const double _lowConfidenceThreshold = 0.7;
+
+  int get _lowConfidenceCount {
+    if (widget.confidences == null) return 0;
+    int count = 0;
+    for (int row = 0; row < 3; row++) {
+      for (int col = 0; col < 3; col++) {
+        if (widget.confidences![row][col] < _lowConfidenceThreshold) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final lowConfCount = _lowConfidenceCount;
+
+    return Column(
+      children: [
+        // Header
+        Container(
+          padding: const EdgeInsets.all(16),
+          color: Colors.black87,
+          child: Column(
+            children: [
+              Text(
+                'Confirm ${widget.faceName} colors',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 4),
+              if (lowConfCount > 0) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.warning_amber, color: Colors.orange, size: 18),
+                    const SizedBox(width: 6),
+                    Text(
+                      '$lowConfCount cell${lowConfCount > 1 ? 's' : ''} may need correction',
+                      style: const TextStyle(color: Colors.orange),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+              ],
+              const Text(
+                'Tap any cell to correct the color',
+                style: TextStyle(color: Colors.white70),
+              ),
+            ],
+          ),
+        ),
+
+        // Color grid
+        Expanded(
+          child: Center(
+            child: _buildColorGrid(),
+          ),
+        ),
+
+        // Color palette for corrections
+        if (_selectedRow != null && _selectedCol != null)
+          Container(
+            padding: const EdgeInsets.all(16),
+            color: Colors.black87,
+            child: Column(
+              children: [
+                const Text(
+                  'Select correct color:',
+                  style: TextStyle(color: Colors.white70),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: CubeColor.values.map((color) {
+                    return GestureDetector(
+                      onTap: () {
+                        widget.onColorChanged(_selectedRow!, _selectedCol!, color);
+                        setState(() {
+                          _selectedRow = null;
+                          _selectedCol = null;
+                        });
+                      },
+                      child: Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: color.color,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white, width: 2),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black26,
+                              blurRadius: 4,
+                              offset: const Offset(2, 2),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+
+        // Action buttons
+        Container(
+          padding: const EdgeInsets.all(24),
+          color: Colors.black87,
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: widget.onRetake,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('RETAKE'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.all(16),
+                    foregroundColor: Colors.white,
+                    side: const BorderSide(color: Colors.white),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: _allColorsSet() ? widget.onConfirm : null,
+                  icon: const Icon(Icons.check),
+                  label: const Text('CONFIRM'),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.all(16),
+                    backgroundColor: AppTheme.primary,
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: Colors.grey,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  bool _allColorsSet() {
+    for (final row in widget.colors) {
+      for (final color in row) {
+        if (color == null) return false;
+      }
+    }
+    return true;
+  }
+
+  Widget _buildColorGrid() {
+    final size = MediaQuery.of(context).size.width * 0.7;
+
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        border: Border.all(color: Colors.white, width: 3),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        children: List.generate(3, (row) {
+          return Expanded(
+            child: Row(
+              children: List.generate(3, (col) {
+                final color = widget.colors[row][col];
+                final isSelected = _selectedRow == row && _selectedCol == col;
+                final confidence = widget.confidences?[row][col] ?? 1.0;
+                final isLowConfidence = confidence < _lowConfidenceThreshold;
+                final isUncertain = color == null;
+
+                // Determine border color and style
+                Color borderColor;
+                double borderWidth;
+
+                if (isSelected) {
+                  borderColor = Colors.cyan;
+                  borderWidth = 4;
+                } else if (isUncertain) {
+                  borderColor = Colors.red;
+                  borderWidth = 3;
+                } else if (isLowConfidence) {
+                  borderColor = Colors.orange;
+                  borderWidth = 3;
+                } else {
+                  borderColor = Colors.white;
+                  borderWidth = 2;
+                }
+
+                return Expanded(
+                  child: GestureDetector(
+                    onTap: () {
+                      setState(() {
+                        if (isSelected) {
+                          _selectedRow = null;
+                          _selectedCol = null;
+                        } else {
+                          _selectedRow = row;
+                          _selectedCol = col;
+                        }
+                      });
+                    },
+                    child: Stack(
+                      children: [
+                        Container(
+                          margin: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: color?.color ?? Colors.grey.shade800,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: borderColor,
+                              width: borderWidth,
+                            ),
+                            boxShadow: isSelected
+                                ? [
+                                    BoxShadow(
+                                      color: Colors.cyan.withValues(alpha: 0.5),
+                                      blurRadius: 8,
+                                      spreadRadius: 2,
+                                    ),
+                                  ]
+                                : null,
+                          ),
+                          child: isUncertain
+                              ? const Center(
+                                  child: Icon(
+                                    Icons.help_outline,
+                                    color: Colors.white54,
+                                    size: 32,
+                                  ),
+                                )
+                              : null,
+                        ),
+                        // Warning indicator for low confidence
+                        if (isLowConfidence && !isUncertain && !isSelected)
+                          Positioned(
+                            top: 2,
+                            right: 2,
+                            child: Container(
+                              padding: const EdgeInsets.all(2),
+                              decoration: BoxDecoration(
+                                color: Colors.orange,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(
+                                Icons.warning,
+                                color: Colors.white,
+                                size: 14,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              }),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+}
+
+================================================================================
+END OF FILES
+================================================================================
